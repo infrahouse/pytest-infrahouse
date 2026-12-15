@@ -41,8 +41,9 @@ Releases: `make release-patch|release-minor|release-major` (requires git-cliff a
 `main`; updates CHANGELOG.md, bumps version in `pyproject.toml`/`.bumpversion.cfg`/`src/pytest_infrahouse/__init__.py`,
 then `git push && git push --tags`).
 
-CI (`.github/workflows/python-CI.yml`) runs lint + `make test` on Python 3.10–3.13, assuming role
-`arn:aws:iam::303467602807:role/pytest-tester` in us-west-2.
+CI (`.github/workflows/python-CI.yml`) calls infrahouse/workflows' `python-ci.yml` at v1: `make bootstrap`,
+`make lint` and `make test` on Python 3.10–3.13, on `ubuntu-latest`, with Terraform. Only `make test` has AWS
+credentials: the role `arn:aws:iam::303467602807:role/pytest-tester` in us-west-2, assumed after `make lint`.
 
 ## Architecture
 
