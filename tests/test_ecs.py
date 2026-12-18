@@ -24,6 +24,8 @@ IMAGE_PARAMETER = (
 )
 # Polls every 6 seconds, for up to 10 minutes: image pull, start and stop of a small task.
 TASK_WAITER_CONFIG = {"Delay": 6, "MaxAttempts": 100}
+# How long the exit-0 task runs: several polls, so the test sees it RUNNING.
+TASK_RUN_SECONDS = 30
 # How long the SSM agent of a new host may take to come online.
 SSM_ONLINE_TIMEOUT = 600
 SSM_POLL_INTERVAL = 15
@@ -291,8 +293,16 @@ def test_task_runs_and_exits_zero(
 ) -> None:
     """
     A task from a public.ecr.aws image runs on the cluster and exits 0.
+
+    The container sleeps before it exits: a container that exits before ECS sees the task
+    RUNNING stops the task with ``TaskFailedToStart``, even with exit code 0.
     """
-    task = run_task(register_task_definition(["sh", "-c", "echo hello && exit 0"]))
+    task = run_task(
+        register_task_definition(["sh", "-c", f"sleep {TASK_RUN_SECONDS} && exit 0"])
+    )
+    assert (
+        task["lastStatus"] == "RUNNING"
+    ), f"{task.get('stopCode')}: {task.get('stoppedReason')} {task['containers']}"
     ecs_client.get_waiter("tasks_stopped").wait(
         cluster=ecs["cluster_arn"]["value"],
         tasks=[task["taskArn"]],
@@ -301,8 +311,9 @@ def test_task_runs_and_exits_zero(
     task = ecs_client.describe_tasks(
         cluster=ecs["cluster_arn"]["value"], tasks=[task["taskArn"]]
     )["tasks"][0]
-    assert task["stopCode"] == "EssentialContainerExited", task
-    assert [container["exitCode"] for container in task["containers"]] == [0], task
+    stop = f"{task.get('stopCode')}: {task.get('stoppedReason')} {task['containers']}"
+    assert task["stopCode"] == "EssentialContainerExited", stop
+    assert [container["exitCode"] for container in task["containers"]] == [0], stop
 
 
 def test_stop_tasks_stops_running_task(
@@ -317,7 +328,9 @@ def test_stop_tasks_stops_running_task(
     returns once the task is STOPPED.
     """
     task = run_task(register_task_definition(["sleep", "3600"]))
-    assert task["lastStatus"] == "RUNNING", task
+    assert (
+        task["lastStatus"] == "RUNNING"
+    ), f"{task.get('stopCode')}: {task.get('stoppedReason')} {task['containers']}"
 
     reason = "Stopped by test_stop_tasks_stops_running_task"
     cluster = ECSCluster(
@@ -407,4 +420,6 @@ def test_task_left_running(
     Keep this test last in the file.
     """
     task = run_task(register_task_definition(["sleep", "3600"]))
-    assert task["lastStatus"] == "RUNNING", task
+    assert (
+        task["lastStatus"] == "RUNNING"
+    ), f"{task.get('stopCode')}: {task.get('stoppedReason')} {task['containers']}"
