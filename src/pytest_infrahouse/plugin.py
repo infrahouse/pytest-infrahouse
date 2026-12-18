@@ -7,7 +7,7 @@ from importlib.resources import as_file, files
 from os import path as osp
 from pathlib import Path
 from textwrap import dedent
-from typing import List
+from typing import Any, Dict, Iterator, List, Optional
 
 import boto3
 import pytest
@@ -399,6 +399,59 @@ def postgres(request, service_network, keep_after, aws_region, test_role_arn):
                 f'subnet_private_ids = {json.dumps(service_network["subnet_private_ids"]["value"])}\n'
             )
             fp.write(f'environment = "test"\n')
+            if test_role_arn:
+                fp.write(f'role_arn = "{test_role_arn}"\n')
+
+        with terraform_apply(
+            module_dir,
+            destroy_after=not keep_after,
+            json_output=True,
+        ) as tf_output:
+            yield tf_output
+
+
+@pytest.fixture(scope="session")
+def eks(
+    request: pytest.FixtureRequest,
+    service_network: Dict[str, Any],
+    keep_after: bool,
+    aws_region: str,
+    test_role_arn: Optional[str],
+) -> Iterator[Dict[str, Any]]:
+    """
+    Create an EKS cluster whose nodes are EC2 instances, in the private subnets of
+    ``service_network``: a managed node group of two t3.medium nodes, 4 vCPUs in all. The IAM
+    principal that creates the cluster, the test role, administers it through an EKS access entry;
+    the cluster has no aws-auth ConfigMap. Its API endpoint is public, so the test reaches it from
+    wherever it runs, and private, for the nodes.
+
+    :param request: pytest's request, for the calling test's name.
+    :param service_network: pytest-infrahouse's network, whose private subnets the cluster uses.
+    :param keep_after: Don't destroy the cluster after the tests.
+    :param aws_region: The Region to create the cluster in.
+    :param test_role_arn: The role Terraform assumes, or ``None`` for the caller's credentials.
+    :return: The Terraform outputs of ``data/eks``, as ``terraform output -json`` writes them:
+
+        - ``cluster_name``: the cluster's name;
+        - ``cluster_arn``: its ARN;
+        - ``cluster_endpoint``: the URL of its Kubernetes API;
+        - ``cluster_certificate_authority_data``: the base64-encoded certificate of the CA that
+          signs the API's certificate;
+        - ``kubernetes_version``: its Kubernetes version;
+        - ``platform_version``: its EKS platform version;
+        - ``node_group_name``: the name of its managed node group;
+        - ``node_role_arn``: the ARN of the nodes' IAM role;
+        - ``node_instance_type``: the nodes' EC2 instance type;
+        - ``node_count``: the number of nodes.
+    """
+    calling_test = osp.basename(request.node.path)
+    subnet_private_ids = service_network["subnet_private_ids"]["value"]
+    with as_file(files("pytest_infrahouse").joinpath("data/eks")) as module_dir:
+        with open(osp.join(module_dir, "terraform.tfvars"), "w") as fp:
+            fp.write(f'region = "{aws_region}"\n')
+            fp.write(f'calling_test = "{calling_test}"\n')
+            fp.write('environment = "test"\n')
+            fp.write(f"subnet_private_ids = {json.dumps(subnet_private_ids)}\n")
             if test_role_arn:
                 fp.write(f'role_arn = "{test_role_arn}"\n')
 
