@@ -17,6 +17,7 @@ from botocore.credentials import RefreshableCredentials
 from botocore.exceptions import ClientError
 from botocore.session import Session as BotocoreSession
 
+from .ecs_cluster import ECSCluster
 from .terraform import terraform_apply
 
 AWS_DEFAULT_REGION = "us-east-1"
@@ -461,6 +462,79 @@ def eks(
             json_output=True,
         ) as tf_output:
             yield tf_output
+
+
+@pytest.fixture(scope="session")
+def ecs(
+    request: pytest.FixtureRequest,
+    service_network: Dict[str, Any],
+    keep_after: bool,
+    aws_region: str,
+    test_role_arn: Optional[str],
+    boto3_session: boto3.Session,
+) -> Iterator[Dict[str, Any]]:
+    """
+    Create an ECS cluster whose capacity is EC2 container instances, ready to run tasks, with no
+    workload of its own. The hosts are an Auto Scaling group in the private subnets of
+    ``service_network``: one t3.micro, 2 vCPUs, that runs AWS's recommended ECS-optimized
+    Amazon Linux 2023. The cluster has no capacity provider, so tests run tasks with the EC2
+    launch type. Tests bring their own task definitions; register their families with
+    ``cleanup_ecs_task_definitions``, which deletes them.
+
+    The fixture yields once every host is an ACTIVE container instance with its agent connected,
+    and raises :class:`~pytest_infrahouse.ecs_cluster.ECSClusterNotReadyError` if that doesn't
+    happen within :data:`~pytest_infrahouse.ecs_cluster.DEFAULT_READY_TIMEOUT` seconds. On
+    teardown, before ``terraform destroy``, it stops the tasks that tests left running.
+
+    :param request: pytest's request, for the calling test's name.
+    :param service_network: pytest-infrahouse's network, whose private subnets the hosts use.
+    :param keep_after: Don't stop the tasks or destroy the cluster after the tests.
+    :param aws_region: The Region to create the cluster in.
+    :param test_role_arn: The role Terraform assumes, or ``None`` for the caller's credentials.
+    :param boto3_session: pytest-infrahouse's session, to wait for the hosts and stop the tasks.
+    :return: The Terraform outputs of ``data/ecs``, as ``terraform output -json`` writes them:
+
+        - ``cluster_name``: the cluster's name;
+        - ``cluster_arn``: its ARN;
+        - ``autoscaling_group_name``: the name of the hosts' Auto Scaling group;
+        - ``host_count``: the number of hosts;
+        - ``instance_type``: the hosts' EC2 instance type;
+        - ``image_id``: the ID of the hosts' image;
+        - ``instance_role_arn``: the ARN of the hosts' IAM role;
+        - ``security_group_id``: the ID of the hosts' security group, which has no inbound rule,
+          for tasks in ``awsvpc`` network mode;
+        - ``subnet_ids``: the IDs of the hosts' subnets, for tasks in ``awsvpc`` network mode.
+    """
+    calling_test = osp.basename(request.node.path)
+    subnet_private_ids = service_network["subnet_private_ids"]["value"]
+    with as_file(files("pytest_infrahouse").joinpath("data/ecs")) as module_dir:
+        with open(osp.join(module_dir, "terraform.tfvars"), "w") as fp:
+            fp.write(f'region = "{aws_region}"\n')
+            fp.write(f'calling_test = "{calling_test}"\n')
+            fp.write('environment = "test"\n')
+            fp.write(f"subnet_private_ids = {json.dumps(subnet_private_ids)}\n")
+            if test_role_arn:
+                fp.write(f'role_arn = "{test_role_arn}"\n')
+
+        with terraform_apply(
+            module_dir,
+            destroy_after=not keep_after,
+            json_output=True,
+        ) as tf_output:
+            cluster = ECSCluster(
+                boto3_session.client(
+                    "ecs", region_name=aws_region, config=ECS_CLIENT_CONFIG
+                ),
+                boto3_session.client("autoscaling", region_name=aws_region),
+                tf_output["cluster_name"]["value"],
+                tf_output["autoscaling_group_name"]["value"],
+            )
+            try:
+                cluster.wait_until_ready()
+                yield tf_output
+            finally:
+                if not keep_after:
+                    cluster.stop_tasks()
 
 
 @pytest.fixture(scope="session")
