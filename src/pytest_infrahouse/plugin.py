@@ -484,7 +484,10 @@ def ecs(
     The fixture yields once every host is an ACTIVE container instance with its agent connected,
     and raises :class:`~pytest_infrahouse.ecs_cluster.ECSClusterNotReadyError` if that doesn't
     happen within :data:`~pytest_infrahouse.ecs_cluster.DEFAULT_READY_TIMEOUT` seconds. On
-    teardown, before ``terraform destroy``, it stops the tasks that tests left running.
+    teardown, before ``terraform destroy``, it stops the tasks that tests left running, and
+    raises :class:`~pytest_infrahouse.ecs_cluster.ECSTasksNotStoppedError` if they aren't STOPPED
+    within :data:`~pytest_infrahouse.ecs_cluster.DEFAULT_STOP_TIMEOUT` seconds; the destroy runs
+    either way.
 
     :param request: pytest's request, for the calling test's name.
     :param service_network: pytest-infrahouse's network, whose private subnets the hosts use.

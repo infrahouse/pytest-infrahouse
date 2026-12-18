@@ -9,6 +9,7 @@ import time
 from typing import Any, Dict, List, Set
 
 from botocore.client import BaseClient
+from botocore.exceptions import WaiterError
 
 LOG = logging.getLogger(__name__)
 
@@ -30,6 +31,12 @@ class ECSClusterNotReadyError(TimeoutError):
     """
     The hosts of the Auto Scaling group didn't all become ACTIVE container instances of the
     cluster, with their agent connected, within the time allowed.
+    """
+
+
+class ECSTasksNotStoppedError(TimeoutError):
+    """
+    Tasks of the cluster that were asked to stop weren't all STOPPED within the time allowed.
     """
 
 
@@ -66,10 +73,12 @@ class ECSCluster:
         all STOPPED.
 
         :param reason: Reason ECS records as the tasks' ``stoppedReason``.
-        :param timeout: How many seconds the tasks may take to stop.
+        :param timeout: How many seconds the tasks may take to stop. They are checked right after
+            ``StopTask``, then every ``DEFAULT_POLL_INTERVAL`` seconds.
         :return: ARNs of the tasks it stopped, empty if none was running.
-        :raise botocore.exceptions.WaiterError: if a task is not STOPPED after ``timeout``
-            seconds.
+        :raise ECSTasksNotStoppedError: if a task is not STOPPED after ``timeout`` seconds. It
+            names the cluster and every task not STOPPED, with its last status, and is chained
+            from botocore's ``WaiterError``.
         """
         task_arns = [
             arn
@@ -85,15 +94,21 @@ class ECSCluster:
             )
 
         waiter = self._ecs_client.get_waiter("tasks_stopped")
-        for start in range(0, len(task_arns), DESCRIBE_BATCH_SIZE):
-            waiter.wait(
-                cluster=self._cluster_name,
-                tasks=task_arns[start : start + DESCRIBE_BATCH_SIZE],
-                WaiterConfig={
-                    "Delay": DEFAULT_POLL_INTERVAL,
-                    "MaxAttempts": max(1, timeout // DEFAULT_POLL_INTERVAL),
-                },
-            )
+        try:
+            for start in range(0, len(task_arns), DESCRIBE_BATCH_SIZE):
+                waiter.wait(
+                    cluster=self._cluster_name,
+                    tasks=task_arns[start : start + DESCRIBE_BATCH_SIZE],
+                    WaiterConfig={
+                        "Delay": DEFAULT_POLL_INTERVAL,
+                        "MaxAttempts": max(1, timeout // DEFAULT_POLL_INTERVAL),
+                    },
+                )
+        except WaiterError as err:
+            raise ECSTasksNotStoppedError(
+                f"After {timeout} seconds, tasks of cluster {self._cluster_name} are not "
+                f"STOPPED: {', '.join(self._describe_not_stopped(task_arns))}"
+            ) from err
         if task_arns:
             LOG.info(
                 "Stopped %d task(s) of cluster %s", len(task_arns), self._cluster_name
@@ -184,3 +199,30 @@ class ECSCluster:
                 ):
                     ready.add(container_instance["ec2InstanceId"])
         return ready
+
+    # --- Private methods ---
+
+    def _describe_not_stopped(self, task_arns: List[str]) -> List[str]:
+        """
+        Describe the tasks of a list that are not STOPPED.
+
+        :param task_arns: ARNs of the cluster's tasks.
+        :return: One description per task not STOPPED: its ARN and last status, or the reason
+            ``DescribeTasks`` gave for not describing it.
+        """
+        not_stopped = []
+        for start in range(0, len(task_arns), DESCRIBE_BATCH_SIZE):
+            response = self._ecs_client.describe_tasks(
+                cluster=self._cluster_name,
+                tasks=task_arns[start : start + DESCRIBE_BATCH_SIZE],
+            )
+            not_stopped.extend(
+                f"{task['taskArn']} ({task['lastStatus']})"
+                for task in response["tasks"]
+                if task["lastStatus"] != "STOPPED"
+            )
+            not_stopped.extend(
+                f"{failure.get('arn')} ({failure.get('reason')})"
+                for failure in response["failures"]
+            )
+        return not_stopped
