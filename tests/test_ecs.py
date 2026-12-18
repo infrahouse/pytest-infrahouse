@@ -13,8 +13,13 @@ from typing import Any, Callable, Dict, List
 import boto3
 import pytest
 from botocore.client import BaseClient
+from botocore.exceptions import WaiterError
 
-from pytest_infrahouse.ecs_cluster import ECSCluster, ECSClusterNotReadyError
+from pytest_infrahouse.ecs_cluster import (
+    ECSCluster,
+    ECSClusterNotReadyError,
+    ECSTasksNotStoppedError,
+)
 from pytest_infrahouse.plugin import ECS_CLIENT_CONFIG
 
 # A small image from ECR Public. Docker Hub rate-limits image pulls from NAT addresses.
@@ -346,6 +351,48 @@ def test_stop_tasks_stops_running_task(
     )["tasks"][0]
     assert task["lastStatus"] == "STOPPED", task
     assert task["stoppedReason"] == reason
+
+
+def test_stop_tasks_times_out(
+    run_task: Callable[[str], Dict[str, Any]],
+    register_task_definition: Callable[[List[str]], str],
+    ecs: Dict[str, Any],
+    ecs_client: BaseClient,
+    autoscaling_client: BaseClient,
+) -> None:
+    """
+    ``ECSCluster.stop_tasks()`` raises ``ECSTasksNotStoppedError``, naming the cluster and the
+    task, when a task isn't STOPPED within the time allowed.
+
+    busybox ``sleep`` runs as PID 1, which ignores SIGTERM, so the task stops only when ECS kills
+    it after the container's 30-second stop timeout. A timeout of 1 second is one check, right
+    after ``StopTask``.
+    """
+    task = run_task(register_task_definition(["sleep", "3600"]))
+    assert (
+        task["lastStatus"] == "RUNNING"
+    ), f"{task.get('stopCode')}: {task.get('stoppedReason')} {task['containers']}"
+
+    cluster_name = ecs["cluster_name"]["value"]
+    cluster = ECSCluster(
+        ecs_client,
+        autoscaling_client,
+        cluster_name,
+        ecs["autoscaling_group_name"]["value"],
+    )
+    with pytest.raises(ECSTasksNotStoppedError) as error:
+        cluster.stop_tasks(timeout=1)
+    assert isinstance(error.value, TimeoutError)
+    assert isinstance(error.value.__cause__, WaiterError)
+    assert cluster_name in str(error.value)
+    assert task["taskArn"] in str(error.value)
+
+    # The task was asked to stop and does, 30 seconds later: the next tests start without it.
+    ecs_client.get_waiter("tasks_stopped").wait(
+        cluster=ecs["cluster_arn"]["value"],
+        tasks=[task["taskArn"]],
+        WaiterConfig=TASK_WAITER_CONFIG,
+    )
 
 
 def test_wait_until_ready_times_out(
