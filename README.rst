@@ -135,8 +135,8 @@ Features
 * ``jumphost``: ~$50-80 (EC2, NLB, EFS)
 * ``elasticsearch``: ~$200-300 (4 EC2 instances, Load Balancers, EBS)
 * ``eks``: ~$135-145 (EKS control plane, 2 EC2 nodes, EBS)
-* ``ecs``: ~$10 (1 EC2 container instance, EBS)
-* **All fixtures combined**: ~$495-685/month
+* ``ecs``: ~$15-20 (1 EC2 container instance, EBS)
+* **All fixtures combined**: ~$500-695/month
 
 **Actual Test Costs (typical runs):**
 
@@ -906,7 +906,7 @@ has no workload of its own: tests bring their own task definitions and tasks.
 **Resources Created:**
 
 * ECS cluster, with Container Insights off and no capacity provider: tests run tasks with ``launchType="EC2"``
-* Auto Scaling group with a launch template: one t3.micro host, 2 vCPUs, in the private subnets of
+* Auto Scaling group with a launch template: one t3.small host, 2 vCPUs and 2 GiB, in the private subnets of
   ``service_network``
 
   * AWS's recommended ECS-optimized Amazon Linux 2023 image, read at apply from the public SSM parameter
@@ -947,7 +947,7 @@ has no workload of its own: tests bring their own task definitions and tasks.
 
 **Capacity:** The host needs 2 vCPUs of on-demand standard instances (quota code ``L-1216C47A``).
 
-**Estimated Cost:** ~$10/month (t3.micro ~$7.60 + 30 GB gp3 root volume ~$2.40; the ECS cluster itself is free)
+**Estimated Cost:** ~$15-20/month (t3.small ~$15.20 + 30 GB gp3 root volume ~$2.40; the ECS cluster itself is free)
 
 **Example:**
 
@@ -1130,13 +1130,13 @@ Cost Summary
 * elasticsearch: ~$200-300
 * postgres: ~$15-25
 * eks: ~$135-145
-* ecs: ~$10
+* ecs: ~$15-20
 * instance_profile: $0
 * probe_role: $0
 * ses: ~$0-1
 * subzone: ~$0.50
 
-**Total: ~$510-710/month**
+**Total: ~$515-720/month**
 
 **Important Notes:**
 

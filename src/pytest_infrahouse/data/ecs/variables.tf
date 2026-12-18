@@ -56,12 +56,14 @@ variable "cluster_name_prefix" {
 variable "instance_type" {
   description = <<-EOT
     EC2 instance type of the hosts: on-demand, from the standard families (A, C, D, H, I, M, R, T, Z), and
-    x86_64, like the image. t3.micro has 2 vCPUs and 1 GiB, enough for the ECS agent and a small task.
+    x86_64, like the image. t3.small has 2 vCPUs and 2 GiB: room for the ECS agent, a small task and the
+    agents an account's Inspector or GuardDuty installs through SSM. A t3.micro's 1 GiB, with no swap,
+    thrashed and stopped answering while Inspector installed its scanner.
     host_count times its vCPUs must fit in the caller's quota of on-demand standard instances in the
-    Region (L-1216C47A): the defaults, 1 host of t3.micro, need 2 vCPUs.
+    Region (L-1216C47A): the defaults, 1 host of t3.small, need 2 vCPUs.
   EOT
   type        = string
-  default     = "t3.micro"
+  default     = "t3.small"
 }
 
 variable "host_count" {

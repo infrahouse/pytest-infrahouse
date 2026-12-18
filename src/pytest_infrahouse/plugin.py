@@ -476,7 +476,7 @@ def ecs(
     """
     Create an ECS cluster whose capacity is EC2 container instances, ready to run tasks, with no
     workload of its own. The hosts are an Auto Scaling group in the private subnets of
-    ``service_network``: one t3.micro, 2 vCPUs, that runs AWS's recommended ECS-optimized
+    ``service_network``: one t3.small, 2 vCPUs, that runs AWS's recommended ECS-optimized
     Amazon Linux 2023. The cluster has no capacity provider, so tests run tasks with the EC2
     launch type. Tests bring their own task definitions; register their families with
     ``cleanup_ecs_task_definitions``, which deletes them.
