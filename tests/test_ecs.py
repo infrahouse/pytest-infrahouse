@@ -31,6 +31,10 @@ IMAGE_PARAMETER = (
 TASK_WAITER_CONFIG = {"Delay": 6, "MaxAttempts": 100}
 # How long the exit-0 task runs: several polls, so the test sees it RUNNING.
 TASK_RUN_SECONDS = 30
+# How long the task test_task_left_running leaves behind runs: a day, longer than any session.
+# The ecs fixture is session-scoped, so in CI's full suite its teardown comes after every other
+# test file, more than an hour later, and the task must still be RUNNING for it to stop.
+LEFT_RUNNING_SECONDS = 86400
 # How long the SSM agent of a new host may take to come online.
 SSM_ONLINE_TIMEOUT = 600
 SSM_POLL_INTERVAL = 15
@@ -464,9 +468,10 @@ def test_task_left_running(
     """
     Leave a task running. The ``ecs`` fixture's teardown stops it before ``terraform destroy``,
     so the session's teardown proves that a forgotten task doesn't break the destroy.
-    Keep this test last in the file.
+    The task runs for ``LEFT_RUNNING_SECONDS``, so it is still RUNNING when the session ends,
+    however long the test files after this one take. Keep this test last in the file.
     """
-    task = run_task(register_task_definition(["sleep", "3600"]))
+    task = run_task(register_task_definition(["sleep", str(LEFT_RUNNING_SECONDS)]))
     assert (
         task["lastStatus"] == "RUNNING"
     ), f"{task.get('stopCode')}: {task.get('stoppedReason')} {task['containers']}"
