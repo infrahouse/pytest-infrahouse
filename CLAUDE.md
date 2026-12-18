@@ -65,10 +65,13 @@ so installing the package makes the fixtures available to any test suite. Three 
    (shipped as package data). Modules source InfraHouse modules from `registry.infrahouse.com` with exact
    version pins (managed by Renovate).
 
-Fixture dependency graph: `jumphost` and `elasticsearch` depend on `service_network` + `subzone`; `postgres`
-depends on `service_network`; `subzone` creates a Route53 zone under `--test-zone-name` and does extra
-boto3-based record cleanup on teardown. `elasticsearch` applies twice (bootstrap mode, tracked via a
-`.bootstrapped` flag file in the module dir).
+Fixture dependency graph: `jumphost` and `elasticsearch` depend on `service_network` + `subzone`; `postgres`,
+`eks` and `ecs` depend on `service_network`; `subzone` creates a Route53 zone under `--test-zone-name` and does
+extra boto3-based record cleanup on teardown. `elasticsearch` applies twice (bootstrap mode, tracked via a
+`.bootstrapped` flag file in the module dir). `ecs` waits until its hosts are ACTIVE container instances before
+it yields, and stops the tasks tests left running before `terraform destroy`; that logic is the `ECSCluster`
+class in `src/pytest_infrahouse/ecs_cluster.py`. Tests that use `ecs` register their task definition families
+with `cleanup_ecs_task_definitions`.
 
 Key operational details:
 
