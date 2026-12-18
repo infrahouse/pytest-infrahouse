@@ -81,4 +81,7 @@ Key operational details:
 - All test resources are tagged (e.g. `created_by_fixture = "infrahouse/pytest-infrahouse/<fixture>"`).
   To find/clean up orphaned tagged resources, use `ih-aws resources` (from infrahouse-toolkit).
   `find_tagged_resources.py` at the repo root is a leftover prototype of that command — don't use or extend it.
-- Tests in `tests/` are integration tests of the fixtures themselves — there are no mocked/offline tests.
+- Tests in `tests/` are integration tests of the fixtures themselves, with no mocks. The exceptions are the
+  variable-validation tests (`test_valid_variables_pass`, `test_invalid_variable_fails` in `tests/test_eks.py`
+  and `tests/test_ecs.py`): they plan a module's `variables.tf` offline with `VariablesPlan` in
+  `tests/conftest.py`, and need only the terraform binary.

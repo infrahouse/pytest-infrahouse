@@ -925,7 +925,9 @@ has no workload of its own: tests bring their own task definitions and tasks.
 * The fixture yields once every host is an ACTIVE container instance with its agent connected. If that takes
   longer than 10 minutes, it raises ``pytest_infrahouse.ecs_cluster.ECSClusterNotReadyError``.
 * On teardown, before ``terraform destroy``, it stops the tasks that tests left running, so a forgotten task
-  doesn't break the destroy. With ``--keep-after`` it stops nothing.
+  doesn't break the destroy. If they aren't STOPPED within 10 minutes, it raises
+  ``pytest_infrahouse.ecs_cluster.ECSTasksNotStoppedError``, naming the cluster and the tasks; the destroy runs
+  either way. With ``--keep-after`` it stops nothing.
 
 **Outputs:**
 
