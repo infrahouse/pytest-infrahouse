@@ -2016,6 +2016,8 @@ A: Depends on which fixtures are used:
 * service_network: ~3-5 minutes (VPC, subnets, NAT gateways)
 * jumphost: ~5-7 minutes (EC2, NLB, EFS)
 * elasticsearch: ~15-20 minutes (requires bootstrap mode with two Terraform applies)
+* eks: ~12-13 minutes to create (the EKS control plane takes ~10), ~11 minutes to destroy
+* ecs: ~1-2 minutes to create, until the host is an ACTIVE container instance; ~2 minutes to destroy
 * instance_profile: ~1 minute (IAM resources only)
 * ses: ~2-3 minutes (domain verification)
 
