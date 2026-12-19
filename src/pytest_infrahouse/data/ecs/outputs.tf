@@ -1,20 +1,25 @@
 output "cluster_name" {
   description = "Name of the ECS cluster"
-  value       = aws_ecs_cluster.this.name
+  value       = module.ecs.cluster_name
 }
 
 output "cluster_arn" {
   description = "ARN of the ECS cluster"
-  value       = aws_ecs_cluster.this.arn
+  value       = data.aws_ecs_cluster.this.arn
+}
+
+output "service_name" {
+  description = "Name of the module's ECS service, which runs behind the load balancer"
+  value       = module.ecs.service_name
 }
 
 output "autoscaling_group_name" {
   description = "Name of the Auto Scaling group of the cluster's hosts"
-  value       = aws_autoscaling_group.hosts.name
+  value       = module.ecs.asg_name
 }
 
 output "host_count" {
-  description = "Number of hosts in the Auto Scaling group"
+  description = "Number of hosts: the minimum and maximum size of their Auto Scaling group"
   value       = var.host_count
 }
 
@@ -23,22 +28,27 @@ output "instance_type" {
   value       = var.instance_type
 }
 
-output "image_id" {
-  description = "ID of the hosts' image: AWS's recommended ECS-optimized Amazon Linux 2023 at apply"
-  value       = data.aws_ami.selected.id
-}
-
-output "instance_role_arn" {
-  description = "ARN of the hosts' IAM role"
-  value       = module.instance_profile.instance_role_arn
-}
-
-output "security_group_id" {
-  description = "ID of the hosts' security group, which has no inbound rule. For tasks in awsvpc network mode."
-  value       = aws_security_group.hosts.id
-}
-
 output "subnet_ids" {
-  description = "IDs of the hosts' subnets. For tasks in awsvpc network mode."
+  description = "IDs of the hosts' subnets"
   value       = var.subnet_private_ids
+}
+
+output "load_balancer_dns_name" {
+  description = "DNS name of the service's load balancer"
+  value       = module.ecs.load_balancer_dns_name
+}
+
+output "dns_hostnames" {
+  description = "Hostnames of the service, in the zone of zone_id"
+  value       = module.ecs.dns_hostnames
+}
+
+output "target_group_arn" {
+  description = "ARN of the load balancer's target group of the service"
+  value       = module.ecs.target_group_arn
+}
+
+output "task_execution_role_arn" {
+  description = "ARN of the service's task execution role"
+  value       = module.ecs.task_execution_role_arn
 }

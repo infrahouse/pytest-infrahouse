@@ -31,6 +31,15 @@ variable "calling_test" {
   type        = string
 }
 
+variable "subnet_public_ids" {
+  description = "Public subnet IDs for the service's load balancer, in at least two Availability Zones."
+  type        = list(string)
+  validation {
+    condition     = length(var.subnet_public_ids) >= 2
+    error_message = "subnet_public_ids must name at least two subnets. Got: ${length(var.subnet_public_ids)}"
+  }
+}
+
 variable "subnet_private_ids" {
   description = <<-EOT
     Private subnet IDs for the hosts. The hosts reach the ECS, SSM and image registry endpoints through
@@ -43,22 +52,34 @@ variable "subnet_private_ids" {
   }
 }
 
-variable "cluster_name_prefix" {
-  description = "Prefix of the cluster's name. A random suffix makes the name unique in the account and region."
+variable "zone_id" {
+  description = "Route53 zone ID for the service's DNS record and the validation of its certificate."
+  type        = string
+}
+
+variable "service_name_prefix" {
+  description = <<-EOT
+    Prefix of the service's name, which the module also gives the cluster and the service's DNS record.
+    A random suffix makes the name unique in the account and Region.
+  EOT
   type        = string
   default     = "pytest-ecs"
   validation {
-    condition     = can(regex("^[a-zA-Z][a-zA-Z0-9-]{0,80}$", var.cluster_name_prefix))
-    error_message = "cluster_name_prefix must start with a letter and contain only letters, numbers, and hyphens."
+    condition = can(regex("^[a-z][a-z0-9-]{0,31}$", var.service_name_prefix))
+    error_message = join(" ", [
+      "service_name_prefix must start with a lowercase letter, followed by at most 31 lowercase letters,",
+      "numbers or hyphens. Got: ${var.service_name_prefix}",
+    ])
   }
 }
 
 variable "instance_type" {
   description = <<-EOT
     EC2 instance type of the hosts: on-demand, from the standard families (A, C, D, H, I, M, R, T, Z), and
-    x86_64, like the image. t3.small has 2 vCPUs and 2 GiB: room for the ECS agent, a small task and the
-    agents an account's Inspector or GuardDuty installs through SSM. A t3.micro's 1 GiB, with no swap,
-    thrashed and stopped answering while Inspector installed its scanner.
+    x86_64, like the module's image. t3.small has 2 vCPUs and 2 GiB: room for the ECS agent, the module's
+    service and CloudWatch agent, a test's small task, and the agents an account's Inspector or GuardDuty
+    installs through SSM. A t3.micro, the module's default, has 1 GiB with no swap: it thrashed and stopped
+    answering while Inspector installed its scanner.
     host_count times its vCPUs must fit in the caller's quota of on-demand standard instances in the
     Region (L-1216C47A): the defaults, 1 host of t3.small, need 2 vCPUs.
   EOT
@@ -68,7 +89,7 @@ variable "instance_type" {
 
 variable "host_count" {
   description = <<-EOT
-    Number of hosts: the desired, minimum and maximum size of their Auto Scaling group.
+    Number of hosts: the minimum and maximum size of their Auto Scaling group.
     host_count times the vCPUs of instance_type must fit in the caller's quota of on-demand standard
     instances in the Region (L-1216C47A).
   EOT

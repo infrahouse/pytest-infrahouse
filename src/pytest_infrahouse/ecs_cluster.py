@@ -1,7 +1,8 @@
 """
 The cluster of the ``ecs`` fixture: an ECS cluster whose capacity is the EC2 instances of an
 Auto Scaling group. The fixture uses :class:`ECSCluster` to wait until the hosts join the cluster
-and, on teardown, to stop the tasks that tests left running.
+and, on teardown, to stop the tasks that tests left running. The tasks of the cluster's services
+are left to ``terraform destroy``, which deletes the services.
 """
 
 import logging
@@ -25,6 +26,8 @@ DEFAULT_STOP_REASON = (
 )
 # DescribeContainerInstances and DescribeTasks accept at most 100 ARNs per call.
 DESCRIBE_BATCH_SIZE = 100
+# ECS sets a task's group to "service:<name>" when a service runs it.
+SERVICE_GROUP_PREFIX = "service:"
 
 
 class ECSClusterNotReadyError(TimeoutError):
@@ -69,24 +72,19 @@ class ECSCluster:
         self, reason: str = DEFAULT_STOP_REASON, timeout: int = DEFAULT_STOP_TIMEOUT
     ) -> List[str]:
         """
-        Stop every task of the cluster whose desired status is RUNNING, and wait until they are
-        all STOPPED.
+        Stop every task of the cluster whose desired status is RUNNING and that no service runs,
+        and wait until they are all STOPPED. A service's tasks are left alone: the service would
+        start new ones, and ``terraform destroy`` deletes the service and its tasks.
 
         :param reason: Reason ECS records as the tasks' ``stoppedReason``.
         :param timeout: How many seconds the tasks may take to stop. They are checked right after
             ``StopTask``, then every ``DEFAULT_POLL_INTERVAL`` seconds.
-        :return: ARNs of the tasks it stopped, empty if none was running.
+        :return: ARNs of the tasks it stopped, empty if no task outside a service was running.
         :raise ECSTasksNotStoppedError: if a task is not STOPPED after ``timeout`` seconds. It
             names the cluster and every task not STOPPED, with its last status, and is chained
             from botocore's ``WaiterError``.
         """
-        task_arns = [
-            arn
-            for page in self._ecs_client.get_paginator("list_tasks").paginate(
-                cluster=self._cluster_name, desiredStatus="RUNNING"
-            )
-            for arn in page["taskArns"]
-        ]
+        task_arns = self._standalone_task_arns
         for arn in task_arns:
             LOG.info("Stopping task %s of cluster %s", arn, self._cluster_name)
             self._ecs_client.stop_task(
@@ -173,6 +171,31 @@ class ECSCluster:
         return self._autoscaling_client.describe_auto_scaling_groups(
             AutoScalingGroupNames=[self._autoscaling_group_name]
         )["AutoScalingGroups"][0]
+
+    @property
+    def _standalone_task_arns(self) -> List[str]:
+        """
+        :return: ARNs of the cluster's tasks whose desired status is RUNNING and that no service
+            runs: the tasks tests started.
+        """
+        running = [
+            arn
+            for page in self._ecs_client.get_paginator("list_tasks").paginate(
+                cluster=self._cluster_name, desiredStatus="RUNNING"
+            )
+            for arn in page["taskArns"]
+        ]
+        standalone = []
+        for start in range(0, len(running), DESCRIBE_BATCH_SIZE):
+            standalone.extend(
+                task["taskArn"]
+                for task in self._ecs_client.describe_tasks(
+                    cluster=self._cluster_name,
+                    tasks=running[start : start + DESCRIBE_BATCH_SIZE],
+                )["tasks"]
+                if not task.get("group", "").startswith(SERVICE_GROUP_PREFIX)
+            )
+        return standalone
 
     @property
     def _ready_instance_ids(self) -> Set[str]:

@@ -468,18 +468,20 @@ def eks(
 def ecs(
     request: pytest.FixtureRequest,
     service_network: Dict[str, Any],
+    subzone: Dict[str, Any],
     keep_after: bool,
     aws_region: str,
     test_role_arn: Optional[str],
     boto3_session: boto3.Session,
 ) -> Iterator[Dict[str, Any]]:
     """
-    Create an ECS cluster whose capacity is EC2 container instances, ready to run tasks, with no
-    workload of its own. The hosts are an Auto Scaling group in the private subnets of
-    ``service_network``: one t3.small, 2 vCPUs, that runs AWS's recommended ECS-optimized
-    Amazon Linux 2023. The cluster has no capacity provider, so tests run tasks with the EC2
-    launch type. Tests bring their own task definitions; register their families with
-    ``cleanup_ecs_task_definitions``, which deletes them.
+    Create an ECS cluster with InfraHouse's ECS module, ``registry.infrahouse.com/infrahouse/ecs/aws``:
+    EC2 container instances, ready to run tasks, and the module's service. The hosts are an Auto
+    Scaling group in the private subnets of ``service_network``: one t3.small, 2 vCPUs. The service
+    runs busybox's ``httpd`` behind an Application Load Balancer in the public subnets, with a DNS
+    record and a certificate in ``subzone``. Tests run their own tasks on the hosts, with the EC2
+    launch type, and register their task definition families with ``cleanup_ecs_task_definitions``,
+    which deletes them.
 
     The fixture yields once every host is an ACTIVE container instance with its agent connected,
     and raises :class:`~pytest_infrahouse.ecs_cluster.ECSClusterNotReadyError` if that doesn't
@@ -487,10 +489,12 @@ def ecs(
     teardown, before ``terraform destroy``, it stops the tasks that tests left running, and
     raises :class:`~pytest_infrahouse.ecs_cluster.ECSTasksNotStoppedError` if they aren't STOPPED
     within :data:`~pytest_infrahouse.ecs_cluster.DEFAULT_STOP_TIMEOUT` seconds; the destroy runs
-    either way.
+    either way. The service's tasks are left to the destroy.
 
     :param request: pytest's request, for the calling test's name.
-    :param service_network: pytest-infrahouse's network, whose private subnets the hosts use.
+    :param service_network: pytest-infrahouse's network: private subnets for the hosts, public
+        subnets for the load balancer.
+    :param subzone: pytest-infrahouse's DNS zone, for the service's record and certificate.
     :param keep_after: Don't stop the tasks or destroy the cluster after the tests.
     :param aws_region: The Region to create the cluster in.
     :param test_role_arn: The role Terraform assumes, or ``None`` for the caller's credentials.
@@ -499,23 +503,28 @@ def ecs(
 
         - ``cluster_name``: the cluster's name;
         - ``cluster_arn``: its ARN;
+        - ``service_name``: the name of the module's service;
         - ``autoscaling_group_name``: the name of the hosts' Auto Scaling group;
         - ``host_count``: the number of hosts;
         - ``instance_type``: the hosts' EC2 instance type;
-        - ``image_id``: the ID of the hosts' image;
-        - ``instance_role_arn``: the ARN of the hosts' IAM role;
-        - ``security_group_id``: the ID of the hosts' security group, which has no inbound rule,
-          for tasks in ``awsvpc`` network mode;
-        - ``subnet_ids``: the IDs of the hosts' subnets, for tasks in ``awsvpc`` network mode.
+        - ``subnet_ids``: the IDs of the hosts' subnets;
+        - ``load_balancer_dns_name``: the DNS name of the service's load balancer;
+        - ``dns_hostnames``: the service's hostnames in ``subzone``;
+        - ``target_group_arn``: the ARN of the load balancer's target group of the service;
+        - ``task_execution_role_arn``: the ARN of the service's task execution role.
     """
     calling_test = osp.basename(request.node.path)
+    subnet_public_ids = service_network["subnet_public_ids"]["value"]
     subnet_private_ids = service_network["subnet_private_ids"]["value"]
+    zone_id = subzone["subzone_id"]["value"]
     with as_file(files("pytest_infrahouse").joinpath("data/ecs")) as module_dir:
         with open(osp.join(module_dir, "terraform.tfvars"), "w") as fp:
             fp.write(f'region = "{aws_region}"\n')
             fp.write(f'calling_test = "{calling_test}"\n')
             fp.write('environment = "test"\n')
+            fp.write(f"subnet_public_ids = {json.dumps(subnet_public_ids)}\n")
             fp.write(f"subnet_private_ids = {json.dumps(subnet_private_ids)}\n")
+            fp.write(f'zone_id = "{zone_id}"\n')
             if test_role_arn:
                 fp.write(f'role_arn = "{test_role_arn}"\n')
 
