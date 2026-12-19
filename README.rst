@@ -56,6 +56,8 @@ Table of Contents
   * `jumphost`_
   * `elasticsearch`_
   * `postgres`_
+  * `eks`_
+  * `ecs`_
   * `instance_profile`_
   * `probe_role`_
   * `ses`_
@@ -111,6 +113,8 @@ Features
   * ``jumphost`` - EC2 jumphost with proper networking
   * ``elasticsearch`` - Elasticsearch cluster setup
   * ``postgres`` - PostgreSQL RDS instance for database testing
+  * ``eks`` - EKS cluster with a managed node group of EC2 nodes
+  * ``ecs`` - ECS cluster from InfraHouse's ECS module: EC2 container instances, ready to run tasks
   * ``ses`` - Simple Email Service configuration
   * ``probe_role`` - IAM role with limited permissions
   * ``subzone`` - Route53 DNS subzone for testing
@@ -130,7 +134,9 @@ Features
 * ``service_network``: ~$100-150 (NAT Gateways: $32/month each)
 * ``jumphost``: ~$50-80 (EC2, NLB, EFS)
 * ``elasticsearch``: ~$200-300 (4 EC2 instances, Load Balancers, EBS)
-* **All fixtures combined**: ~$350-530/month
+* ``eks``: ~$135-145 (EKS control plane, 2 EC2 nodes, EBS)
+* ``ecs``: ~$35-40 (1 EC2 container instance, Application Load Balancer, EBS)
+* **All fixtures combined**: ~$520-715/month
 
 **Actual Test Costs (typical runs):**
 
@@ -363,6 +369,8 @@ Available Fixtures
 * ``jumphost`` - EC2 jumphost in the service network
 * ``elasticsearch`` - Elasticsearch cluster
 * ``postgres`` - PostgreSQL RDS instance
+* ``eks`` - EKS cluster with a managed node group, in the service network
+* ``ecs`` - ECS cluster from InfraHouse's ECS module, in the service network
 * ``ses`` - Simple Email Service setup
 * ``probe_role`` - IAM role with limited permissions
 * ``subzone`` - Route53 DNS subzone for testing
@@ -839,6 +847,145 @@ postgres
         connection_string = postgres["connection_string"]["value"]
         assert connection_string.startswith("postgresql://")
 
+eks
+~~~
+
+**Purpose:** Creates an EKS cluster whose nodes are EC2 instances, for testing modules that run on Kubernetes or
+watch it (for example, GuardDuty's EKS protection).
+
+**Resources Created:**
+
+* EKS cluster, Kubernetes 1.37, in the private subnets of ``service_network``
+* Access entries only, no ``aws-auth`` ConfigMap: the IAM principal that creates the cluster (the test role)
+  gets an access entry with ``AmazonEKSClusterAdminPolicy`` and administers the cluster
+* Public and private API endpoints: the test reaches the Kubernetes API from wherever it runs, and the nodes
+  reach it through the private endpoint
+* Managed node group of two on-demand t3.medium nodes (Amazon Linux 2023), 4 vCPUs in all
+* IAM roles for the cluster and for the nodes
+
+**Outputs:**
+
+* ``cluster_name`` - Name of the EKS cluster
+* ``cluster_arn`` - ARN of the EKS cluster
+* ``cluster_endpoint`` - URL of the cluster's Kubernetes API
+* ``cluster_certificate_authority_data`` - Base64-encoded certificate of the CA that signs the API's certificate
+* ``kubernetes_version`` - Kubernetes version of the cluster
+* ``platform_version`` - EKS platform version of the cluster
+* ``node_group_name`` - Name of the managed node group
+* ``node_role_arn`` - ARN of the nodes' IAM role
+* ``node_instance_type`` - EC2 instance type of the nodes
+* ``node_count`` - Number of nodes
+
+**Dependencies:**
+
+* ``service_network`` (private subnets, with a NAT gateway so the nodes can pull images)
+
+**Capacity:** The nodes need 4 vCPUs of on-demand standard instances. The test account's quota of them in the
+test's Region (quota code ``L-1216C47A``) must allow that, on top of what else runs there.
+
+**Estimated Cost:** ~$135-145/month (EKS control plane $0.10/hour ~$73 + 2x t3.medium ~$61 + EBS volumes)
+
+**Example:**
+
+.. code-block:: python
+
+    def test_eks_cluster(eks, boto3_session, aws_region):
+        """Test the EKS cluster is active at the fixture's Kubernetes version."""
+        eks_client = boto3_session.client("eks", region_name=aws_region)
+        cluster = eks_client.describe_cluster(name=eks["cluster_name"]["value"])["cluster"]
+
+        assert cluster["status"] == "ACTIVE"
+        assert cluster["version"] == eks["kubernetes_version"]["value"]
+
+ecs
+~~~
+
+**Purpose:** Creates an ECS cluster with InfraHouse's ECS module (``registry.infrahouse.com/infrahouse/ecs/aws``),
+ready to run tasks. Tests run their own task definitions and tasks on the cluster's hosts. The cluster also runs
+the module's service, which needs a container image: a small web server behind the module's load balancer.
+
+**Resources Created** (by the module):
+
+* ECS cluster, with a capacity provider for the hosts' Auto Scaling group. Run tests' tasks with
+  ``launchType="EC2"``.
+* Auto Scaling group: one t3.small host, 2 vCPUs and 2 GiB, in the private subnets of ``service_network``,
+  running the module's ECS-optimized Amazon Linux 2023 image and its CloudWatch agent
+* ECS service: busybox's ``httpd`` from ``public.ecr.aws``, behind an Application Load Balancer in the public
+  subnets, with a DNS record (``ecs.<subzone>``) and an ACM certificate in ``subzone``
+* The module's IAM roles, CloudWatch log groups and alarms (their notifications go to ``test@example.com``),
+  and the load balancer's access-log bucket, which the module replicates to a second Region: us-west-2, or
+  us-east-1 when the fixture runs in us-west-2
+
+**Readiness and Teardown:**
+
+* The fixture yields once every host is an ACTIVE container instance with its agent connected. If that takes
+  longer than 10 minutes, it raises ``pytest_infrahouse.ecs_cluster.ECSClusterNotReadyError``. The service may
+  still be starting then.
+* On teardown, before ``terraform destroy``, it stops the tasks that tests left running, so a forgotten task
+  doesn't break the destroy. If they aren't STOPPED within 10 minutes, it raises
+  ``pytest_infrahouse.ecs_cluster.ECSTasksNotStoppedError``, naming the cluster and the tasks; the destroy runs
+  either way. It leaves the service's tasks to the destroy. With ``--keep-after`` it stops nothing.
+* ``terraform destroy`` only deregisters the task definitions of the module's service and CloudWatch agent
+  daemon. The fixture hands their families to ``cleanup_ecs_task_definitions``, which deletes them after the
+  destroy.
+
+**Outputs:**
+
+* ``cluster_name`` - Name of the ECS cluster
+* ``cluster_arn`` - ARN of the ECS cluster
+* ``service_name`` - Name of the module's ECS service
+* ``autoscaling_group_name`` - Name of the hosts' Auto Scaling group
+* ``host_count`` - Number of hosts
+* ``instance_type`` - EC2 instance type of the hosts
+* ``subnet_ids`` - IDs of the hosts' subnets
+* ``load_balancer_dns_name`` - DNS name of the service's load balancer
+* ``dns_hostnames`` - The service's hostnames in ``subzone``
+* ``target_group_arn`` - ARN of the load balancer's target group of the service
+* ``task_execution_role_arn`` - ARN of the service's task execution role
+
+**Dependencies:**
+
+* ``service_network`` (private subnets, with a NAT gateway so the hosts reach ECS, SSM and image registries;
+  public subnets for the load balancer)
+* ``subzone`` (the service's DNS record and the validation of its certificate)
+* Register your task definition families with ``cleanup_ecs_task_definitions``, which deletes them at the end
+  of the session
+
+**Capacity:** The host needs 2 vCPUs of on-demand standard instances (quota code ``L-1216C47A``).
+
+**Estimated Cost:** ~$35-40/month (t3.small ~$15.20, Application Load Balancer ~$16.40 plus its capacity units,
+30 GB gp3 root volume ~$2.40; the ECS cluster itself is free)
+
+**Example:**
+
+.. code-block:: python
+
+    def test_task_exits_zero(ecs, cleanup_ecs_task_definitions, boto3_session, aws_region):
+        """Run a task on the cluster and check it exits 0."""
+        ecs_client = boto3_session.client("ecs", region_name=aws_region)
+        cleanup_ecs_task_definitions("my-test-task")
+        task_definition_arn = ecs_client.register_task_definition(
+            family="my-test-task",
+            containerDefinitions=[
+                {
+                    "name": "main",
+                    # Prefer public.ecr.aws: Docker Hub rate-limits pulls from NAT addresses.
+                    "image": "public.ecr.aws/docker/library/busybox:1.37",
+                    "memory": 64,
+                    "command": ["sh", "-c", "exit 0"],
+                }
+            ],
+        )["taskDefinition"]["taskDefinitionArn"]
+
+        cluster_arn = ecs["cluster_arn"]["value"]
+        task_arn = ecs_client.run_task(
+            cluster=cluster_arn, taskDefinition=task_definition_arn, launchType="EC2"
+        )["tasks"][0]["taskArn"]
+        ecs_client.get_waiter("tasks_stopped").wait(cluster=cluster_arn, tasks=[task_arn])
+
+        task = ecs_client.describe_tasks(cluster=cluster_arn, tasks=[task_arn])["tasks"][0]
+        assert task["containers"][0]["exitCode"] == 0
+
 instance_profile
 ~~~~~~~~~~~~~~~~
 
@@ -989,12 +1136,14 @@ Cost Summary
 * jumphost: ~$50-80
 * elasticsearch: ~$200-300
 * postgres: ~$15-25
+* eks: ~$135-145
+* ecs: ~$35-40
 * instance_profile: $0
 * probe_role: $0
 * ses: ~$0-1
 * subzone: ~$0.50
 
-**Total: ~$365-555/month**
+**Total: ~$535-740/month**
 
 **Important Notes:**
 
@@ -1874,6 +2023,9 @@ A: Depends on which fixtures are used:
 * service_network: ~3-5 minutes (VPC, subnets, NAT gateways)
 * jumphost: ~5-7 minutes (EC2, NLB, EFS)
 * elasticsearch: ~15-20 minutes (requires bootstrap mode with two Terraform applies)
+* eks: ~12-13 minutes to create (the EKS control plane takes ~10), ~11 minutes to destroy
+* ecs: ~4 minutes to create (InfraHouse's ECS module, with its load balancer, certificate and service), until
+  the host is an ACTIVE container instance; ~5 minutes to destroy
 * instance_profile: ~1 minute (IAM resources only)
 * ses: ~2-3 minutes (domain verification)
 
