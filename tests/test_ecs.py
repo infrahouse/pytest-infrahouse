@@ -220,6 +220,30 @@ def test_service_is_running(
         time.sleep(SERVICE_POLL_INTERVAL)
 
 
+def test_service_task_definition_families(
+    ecs: Dict[str, Any], ecs_client: BaseClient, autoscaling_client: BaseClient
+) -> None:
+    """
+    ``ECSCluster.service_task_definition_families`` names the task definition families of the
+    cluster's services: the module's service and its CloudWatch agent daemon. ``terraform destroy``
+    only deregisters them, so the fixture has ``cleanup_ecs_task_definitions`` delete them after it.
+    """
+    service_name = ecs["service_name"]["value"]
+    cluster = ECSCluster(
+        ecs_client,
+        autoscaling_client,
+        ecs["cluster_name"]["value"],
+        ecs["autoscaling_group_name"]["value"],
+    )
+    families = cluster.service_task_definition_families
+    service_count = len(
+        ecs_client.list_services(cluster=ecs["cluster_name"]["value"])["serviceArns"]
+    )
+    assert service_name in families
+    assert len(families) == service_count >= 2, families
+    assert all(family.startswith(service_name) for family in families), families
+
+
 def test_outputs_match_aws(
     ecs: Dict[str, Any],
     ecs_client: BaseClient,
