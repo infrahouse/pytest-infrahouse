@@ -114,7 +114,7 @@ Features
   * ``elasticsearch`` - Elasticsearch cluster setup
   * ``postgres`` - PostgreSQL RDS instance for database testing
   * ``eks`` - EKS cluster with a managed node group of EC2 nodes
-  * ``ecs`` - ECS cluster whose capacity is EC2 container instances, ready to run tasks
+  * ``ecs`` - ECS cluster from InfraHouse's ECS module: EC2 container instances, ready to run tasks
   * ``ses`` - Simple Email Service configuration
   * ``probe_role`` - IAM role with limited permissions
   * ``subzone`` - Route53 DNS subzone for testing
@@ -135,8 +135,8 @@ Features
 * ``jumphost``: ~$50-80 (EC2, NLB, EFS)
 * ``elasticsearch``: ~$200-300 (4 EC2 instances, Load Balancers, EBS)
 * ``eks``: ~$135-145 (EKS control plane, 2 EC2 nodes, EBS)
-* ``ecs``: ~$15-20 (1 EC2 container instance, EBS)
-* **All fixtures combined**: ~$500-695/month
+* ``ecs``: ~$35-40 (1 EC2 container instance, Application Load Balancer, EBS)
+* **All fixtures combined**: ~$520-715/month
 
 **Actual Test Costs (typical runs):**
 
@@ -370,7 +370,7 @@ Available Fixtures
 * ``elasticsearch`` - Elasticsearch cluster
 * ``postgres`` - PostgreSQL RDS instance
 * ``eks`` - EKS cluster with a managed node group, in the service network
-* ``ecs`` - ECS cluster with EC2 container instances, in the service network
+* ``ecs`` - ECS cluster from InfraHouse's ECS module, in the service network
 * ``ses`` - Simple Email Service setup
 * ``probe_role`` - IAM role with limited permissions
 * ``subzone`` - Route53 DNS subzone for testing
@@ -900,56 +900,61 @@ test's Region (quota code ``L-1216C47A``) must allow that, on top of what else r
 ecs
 ~~~
 
-**Purpose:** Creates an ECS cluster whose capacity is EC2 container instances, ready to run tasks. The cluster
-has no workload of its own: tests bring their own task definitions and tasks.
+**Purpose:** Creates an ECS cluster with InfraHouse's ECS module (``registry.infrahouse.com/infrahouse/ecs/aws``),
+ready to run tasks. Tests run their own task definitions and tasks on the cluster's hosts. The cluster also runs
+the module's service, which needs a container image: a small web server behind the module's load balancer.
 
-**Resources Created:**
+**Resources Created** (by the module):
 
-* ECS cluster, with Container Insights off and no capacity provider: tests run tasks with ``launchType="EC2"``
-* Auto Scaling group with a launch template: one t3.small host, 2 vCPUs and 2 GiB, in the private subnets of
-  ``service_network``
-
-  * AWS's recommended ECS-optimized Amazon Linux 2023 image, read at apply from the public SSM parameter
-    ``/aws/service/ecs/optimized-ami/amazon-linux-2023/recommended/image_id``
-  * IMDSv2 required, encrypted root volume, no SSH key
-  * User data that names the cluster (``ECS_CLUSTER``)
-
-* Security group with no inbound rule
-* IAM instance profile (``infrahouse/instance-profile/aws``): what the ECS agent needs, scoped to the cluster
-  where an action allows it; ECR pulls and awslogs writes in the account and Region, for task definitions
-  without an execution role; and ``AmazonSSMManagedInstanceCore``, so Session Manager and GuardDuty's
-  automated runtime agent reach the hosts
+* ECS cluster, with a capacity provider for the hosts' Auto Scaling group. Run tests' tasks with
+  ``launchType="EC2"``.
+* Auto Scaling group: one t3.small host, 2 vCPUs and 2 GiB, in the private subnets of ``service_network``,
+  running the module's ECS-optimized Amazon Linux 2023 image and its CloudWatch agent
+* ECS service: busybox's ``httpd`` from ``public.ecr.aws``, behind an Application Load Balancer in the public
+  subnets, with a DNS record (``ecs.<subzone>``) and an ACM certificate in ``subzone``
+* The module's IAM roles, CloudWatch log groups and alarms (their notifications go to ``test@example.com``),
+  and the load balancer's access-log bucket, which the module replicates to a second Region: us-west-2, or
+  us-east-1 when the fixture runs in us-west-2
 
 **Readiness and Teardown:**
 
 * The fixture yields once every host is an ACTIVE container instance with its agent connected. If that takes
-  longer than 10 minutes, it raises ``pytest_infrahouse.ecs_cluster.ECSClusterNotReadyError``.
+  longer than 10 minutes, it raises ``pytest_infrahouse.ecs_cluster.ECSClusterNotReadyError``. The service may
+  still be starting then.
 * On teardown, before ``terraform destroy``, it stops the tasks that tests left running, so a forgotten task
   doesn't break the destroy. If they aren't STOPPED within 10 minutes, it raises
   ``pytest_infrahouse.ecs_cluster.ECSTasksNotStoppedError``, naming the cluster and the tasks; the destroy runs
-  either way. With ``--keep-after`` it stops nothing.
+  either way. It leaves the service's tasks to the destroy. With ``--keep-after`` it stops nothing.
+* ``terraform destroy`` only deregisters the task definitions of the module's service and CloudWatch agent
+  daemon. The fixture hands their families to ``cleanup_ecs_task_definitions``, which deletes them after the
+  destroy.
 
 **Outputs:**
 
 * ``cluster_name`` - Name of the ECS cluster
 * ``cluster_arn`` - ARN of the ECS cluster
+* ``service_name`` - Name of the module's ECS service
 * ``autoscaling_group_name`` - Name of the hosts' Auto Scaling group
 * ``host_count`` - Number of hosts
 * ``instance_type`` - EC2 instance type of the hosts
-* ``image_id`` - ID of the hosts' image
-* ``instance_role_arn`` - ARN of the hosts' IAM role
-* ``security_group_id`` - ID of the hosts' security group, for tasks in ``awsvpc`` network mode
-* ``subnet_ids`` - IDs of the hosts' subnets, for tasks in ``awsvpc`` network mode
+* ``subnet_ids`` - IDs of the hosts' subnets
+* ``load_balancer_dns_name`` - DNS name of the service's load balancer
+* ``dns_hostnames`` - The service's hostnames in ``subzone``
+* ``target_group_arn`` - ARN of the load balancer's target group of the service
+* ``task_execution_role_arn`` - ARN of the service's task execution role
 
 **Dependencies:**
 
-* ``service_network`` (private subnets, with a NAT gateway so the hosts reach ECS, SSM and image registries)
+* ``service_network`` (private subnets, with a NAT gateway so the hosts reach ECS, SSM and image registries;
+  public subnets for the load balancer)
+* ``subzone`` (the service's DNS record and the validation of its certificate)
 * Register your task definition families with ``cleanup_ecs_task_definitions``, which deletes them at the end
   of the session
 
 **Capacity:** The host needs 2 vCPUs of on-demand standard instances (quota code ``L-1216C47A``).
 
-**Estimated Cost:** ~$15-20/month (t3.small ~$15.20 + 30 GB gp3 root volume ~$2.40; the ECS cluster itself is free)
+**Estimated Cost:** ~$35-40/month (t3.small ~$15.20, Application Load Balancer ~$16.40 plus its capacity units,
+30 GB gp3 root volume ~$2.40; the ECS cluster itself is free)
 
 **Example:**
 
@@ -1132,13 +1137,13 @@ Cost Summary
 * elasticsearch: ~$200-300
 * postgres: ~$15-25
 * eks: ~$135-145
-* ecs: ~$15-20
+* ecs: ~$35-40
 * instance_profile: $0
 * probe_role: $0
 * ses: ~$0-1
 * subzone: ~$0.50
 
-**Total: ~$515-720/month**
+**Total: ~$535-740/month**
 
 **Important Notes:**
 
@@ -2019,7 +2024,8 @@ A: Depends on which fixtures are used:
 * jumphost: ~5-7 minutes (EC2, NLB, EFS)
 * elasticsearch: ~15-20 minutes (requires bootstrap mode with two Terraform applies)
 * eks: ~12-13 minutes to create (the EKS control plane takes ~10), ~11 minutes to destroy
-* ecs: ~1-2 minutes to create, until the host is an ACTIVE container instance; ~2 minutes to destroy
+* ecs: ~4 minutes to create (InfraHouse's ECS module, with its load balancer, certificate and service), until
+  the host is an ACTIVE container instance; ~5 minutes to destroy
 * instance_profile: ~1 minute (IAM resources only)
 * ses: ~2-3 minutes (domain verification)
 
