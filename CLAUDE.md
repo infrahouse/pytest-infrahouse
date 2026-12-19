@@ -65,10 +65,19 @@ so installing the package makes the fixtures available to any test suite. Three 
    (shipped as package data). Modules source InfraHouse modules from `registry.infrahouse.com` with exact
    version pins (managed by Renovate).
 
-Fixture dependency graph: `jumphost` and `elasticsearch` depend on `service_network` + `subzone`; `postgres`
-depends on `service_network`; `subzone` creates a Route53 zone under `--test-zone-name` and does extra
-boto3-based record cleanup on teardown. `elasticsearch` applies twice (bootstrap mode, tracked via a
-`.bootstrapped` flag file in the module dir).
+Fixture dependency graph: `jumphost`, `elasticsearch` and `ecs` depend on `service_network` + `subzone`;
+`postgres` and `eks` depend on `service_network`; `subzone` creates a Route53 zone under `--test-zone-name` and
+does extra boto3-based record cleanup on teardown. `elasticsearch` applies twice (bootstrap mode, tracked via a
+`.bootstrapped` flag file in the module dir). `ecs` wraps InfraHouse's ECS module, whose service runs behind a
+load balancer. It waits until its hosts are ACTIVE container instances before it yields, and stops the tasks
+tests left running, not the service's, before `terraform destroy`; that logic is the `ECSCluster` class in
+`src/pytest_infrahouse/ecs_cluster.py`. Tests that use `ecs` register their task definition families with
+`cleanup_ecs_task_definitions`.
+
+Fixture modules wrap InfraHouse's modules from `registry.infrahouse.com` where one exists (jumphost, ecs,
+service-network, ...), rather than rebuilding what a module already does: the fixture then exercises the module
+and gets its fixes. Search the registry, or the infrahouse GitHub organization, before writing resources by
+hand. `eks` builds its resources itself because InfraHouse has no EKS module.
 
 Key operational details:
 
@@ -78,4 +87,7 @@ Key operational details:
 - All test resources are tagged (e.g. `created_by_fixture = "infrahouse/pytest-infrahouse/<fixture>"`).
   To find/clean up orphaned tagged resources, use `ih-aws resources` (from infrahouse-toolkit).
   `find_tagged_resources.py` at the repo root is a leftover prototype of that command — don't use or extend it.
-- Tests in `tests/` are integration tests of the fixtures themselves — there are no mocked/offline tests.
+- Tests in `tests/` are integration tests of the fixtures themselves, with no mocks. The exceptions are the
+  variable-validation tests (`test_valid_variables_pass`, `test_invalid_variable_fails` in `tests/test_eks.py`
+  and `tests/test_ecs.py`): they plan a module's `variables.tf` offline with `VariablesPlan` in
+  `tests/conftest.py`, and need only the terraform binary.

@@ -7,7 +7,7 @@ from importlib.resources import as_file, files
 from os import path as osp
 from pathlib import Path
 from textwrap import dedent
-from typing import List
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 import boto3
 import pytest
@@ -17,6 +17,7 @@ from botocore.credentials import RefreshableCredentials
 from botocore.exceptions import ClientError
 from botocore.session import Session as BotocoreSession
 
+from .ecs_cluster import ECSCluster
 from .terraform import terraform_apply
 
 AWS_DEFAULT_REGION = "us-east-1"
@@ -408,6 +409,151 @@ def postgres(request, service_network, keep_after, aws_region, test_role_arn):
             json_output=True,
         ) as tf_output:
             yield tf_output
+
+
+@pytest.fixture(scope="session")
+def eks(
+    request: pytest.FixtureRequest,
+    service_network: Dict[str, Any],
+    keep_after: bool,
+    aws_region: str,
+    test_role_arn: Optional[str],
+) -> Iterator[Dict[str, Any]]:
+    """
+    Create an EKS cluster whose nodes are EC2 instances, in the private subnets of
+    ``service_network``: a managed node group of two t3.medium nodes, 4 vCPUs in all. The IAM
+    principal that creates the cluster, the test role, administers it through an EKS access entry;
+    the cluster has no aws-auth ConfigMap. Its API endpoint is public, so the test reaches it from
+    wherever it runs, and private, for the nodes.
+
+    :param request: pytest's request, for the calling test's name.
+    :param service_network: pytest-infrahouse's network, whose private subnets the cluster uses.
+    :param keep_after: Don't destroy the cluster after the tests.
+    :param aws_region: The Region to create the cluster in.
+    :param test_role_arn: The role Terraform assumes, or ``None`` for the caller's credentials.
+    :return: The Terraform outputs of ``data/eks``, as ``terraform output -json`` writes them:
+
+        - ``cluster_name``: the cluster's name;
+        - ``cluster_arn``: its ARN;
+        - ``cluster_endpoint``: the URL of its Kubernetes API;
+        - ``cluster_certificate_authority_data``: the base64-encoded certificate of the CA that
+          signs the API's certificate;
+        - ``kubernetes_version``: its Kubernetes version;
+        - ``platform_version``: its EKS platform version;
+        - ``node_group_name``: the name of its managed node group;
+        - ``node_role_arn``: the ARN of the nodes' IAM role;
+        - ``node_instance_type``: the nodes' EC2 instance type;
+        - ``node_count``: the number of nodes.
+    """
+    calling_test = osp.basename(request.node.path)
+    subnet_private_ids = service_network["subnet_private_ids"]["value"]
+    with as_file(files("pytest_infrahouse").joinpath("data/eks")) as module_dir:
+        with open(osp.join(module_dir, "terraform.tfvars"), "w") as fp:
+            fp.write(f'region = "{aws_region}"\n')
+            fp.write(f'calling_test = "{calling_test}"\n')
+            fp.write('environment = "test"\n')
+            fp.write(f"subnet_private_ids = {json.dumps(subnet_private_ids)}\n")
+            if test_role_arn:
+                fp.write(f'role_arn = "{test_role_arn}"\n')
+
+        with terraform_apply(
+            module_dir,
+            destroy_after=not keep_after,
+            json_output=True,
+        ) as tf_output:
+            yield tf_output
+
+
+@pytest.fixture(scope="session")
+def ecs(
+    request: pytest.FixtureRequest,
+    service_network: Dict[str, Any],
+    subzone: Dict[str, Any],
+    keep_after: bool,
+    aws_region: str,
+    test_role_arn: Optional[str],
+    boto3_session: boto3.Session,
+    cleanup_ecs_task_definitions: Callable[[str], None],
+) -> Iterator[Dict[str, Any]]:
+    """
+    Create an ECS cluster with InfraHouse's ECS module, ``registry.infrahouse.com/infrahouse/ecs/aws``:
+    EC2 container instances, ready to run tasks, and the module's service. The hosts are an Auto
+    Scaling group in the private subnets of ``service_network``: one t3.small, 2 vCPUs. The service
+    runs busybox's ``httpd`` behind an Application Load Balancer in the public subnets, with a DNS
+    record and a certificate in ``subzone``. Tests run their own tasks on the hosts, with the EC2
+    launch type, and register their task definition families with ``cleanup_ecs_task_definitions``,
+    which deletes them.
+
+    The fixture yields once every host is an ACTIVE container instance with its agent connected,
+    and raises :class:`~pytest_infrahouse.ecs_cluster.ECSClusterNotReadyError` if that doesn't
+    happen within :data:`~pytest_infrahouse.ecs_cluster.DEFAULT_READY_TIMEOUT` seconds. On
+    teardown, before ``terraform destroy``, it stops the tasks that tests left running, and
+    raises :class:`~pytest_infrahouse.ecs_cluster.ECSTasksNotStoppedError` if they aren't STOPPED
+    within :data:`~pytest_infrahouse.ecs_cluster.DEFAULT_STOP_TIMEOUT` seconds; the destroy runs
+    either way. The service's tasks are left to the destroy. ``terraform destroy`` only
+    deregisters the task definitions of the module's services, so the fixture hands their families
+    to ``cleanup_ecs_task_definitions``, which deletes them after the destroy.
+
+    :param request: pytest's request, for the calling test's name.
+    :param service_network: pytest-infrahouse's network: private subnets for the hosts, public
+        subnets for the load balancer.
+    :param subzone: pytest-infrahouse's DNS zone, for the service's record and certificate.
+    :param keep_after: Don't stop the tasks or destroy the cluster after the tests.
+    :param aws_region: The Region to create the cluster in.
+    :param test_role_arn: The role Terraform assumes, or ``None`` for the caller's credentials.
+    :param boto3_session: pytest-infrahouse's session, to wait for the hosts and stop the tasks.
+    :param cleanup_ecs_task_definitions: pytest-infrahouse's cleanup of task definition families,
+        for the families of the module's services. It runs after this fixture's teardown.
+    :return: The Terraform outputs of ``data/ecs``, as ``terraform output -json`` writes them:
+
+        - ``cluster_name``: the cluster's name;
+        - ``cluster_arn``: its ARN;
+        - ``service_name``: the name of the module's service;
+        - ``autoscaling_group_name``: the name of the hosts' Auto Scaling group;
+        - ``host_count``: the number of hosts;
+        - ``instance_type``: the hosts' EC2 instance type;
+        - ``subnet_ids``: the IDs of the hosts' subnets;
+        - ``load_balancer_dns_name``: the DNS name of the service's load balancer;
+        - ``dns_hostnames``: the service's hostnames in ``subzone``;
+        - ``target_group_arn``: the ARN of the load balancer's target group of the service;
+        - ``task_execution_role_arn``: the ARN of the service's task execution role.
+    """
+    calling_test = osp.basename(request.node.path)
+    subnet_public_ids = service_network["subnet_public_ids"]["value"]
+    subnet_private_ids = service_network["subnet_private_ids"]["value"]
+    zone_id = subzone["subzone_id"]["value"]
+    with as_file(files("pytest_infrahouse").joinpath("data/ecs")) as module_dir:
+        with open(osp.join(module_dir, "terraform.tfvars"), "w") as fp:
+            fp.write(f'region = "{aws_region}"\n')
+            fp.write(f'calling_test = "{calling_test}"\n')
+            fp.write('environment = "test"\n')
+            fp.write(f"subnet_public_ids = {json.dumps(subnet_public_ids)}\n")
+            fp.write(f"subnet_private_ids = {json.dumps(subnet_private_ids)}\n")
+            fp.write(f'zone_id = "{zone_id}"\n')
+            if test_role_arn:
+                fp.write(f'role_arn = "{test_role_arn}"\n')
+
+        with terraform_apply(
+            module_dir,
+            destroy_after=not keep_after,
+            json_output=True,
+        ) as tf_output:
+            cluster = ECSCluster(
+                boto3_session.client(
+                    "ecs", region_name=aws_region, config=ECS_CLIENT_CONFIG
+                ),
+                boto3_session.client("autoscaling", region_name=aws_region),
+                tf_output["cluster_name"]["value"],
+                tf_output["autoscaling_group_name"]["value"],
+            )
+            try:
+                cluster.wait_until_ready()
+                for family in cluster.service_task_definition_families:
+                    cleanup_ecs_task_definitions(family)
+                yield tf_output
+            finally:
+                if not keep_after:
+                    cluster.stop_tasks()
 
 
 @pytest.fixture(scope="session")
