@@ -7,7 +7,7 @@ from importlib.resources import as_file, files
 from os import path as osp
 from pathlib import Path
 from textwrap import dedent
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 import boto3
 import pytest
@@ -473,6 +473,7 @@ def ecs(
     aws_region: str,
     test_role_arn: Optional[str],
     boto3_session: boto3.Session,
+    cleanup_ecs_task_definitions: Callable[[str], None],
 ) -> Iterator[Dict[str, Any]]:
     """
     Create an ECS cluster with InfraHouse's ECS module, ``registry.infrahouse.com/infrahouse/ecs/aws``:
@@ -489,7 +490,9 @@ def ecs(
     teardown, before ``terraform destroy``, it stops the tasks that tests left running, and
     raises :class:`~pytest_infrahouse.ecs_cluster.ECSTasksNotStoppedError` if they aren't STOPPED
     within :data:`~pytest_infrahouse.ecs_cluster.DEFAULT_STOP_TIMEOUT` seconds; the destroy runs
-    either way. The service's tasks are left to the destroy.
+    either way. The service's tasks are left to the destroy. ``terraform destroy`` only
+    deregisters the task definitions of the module's services, so the fixture hands their families
+    to ``cleanup_ecs_task_definitions``, which deletes them after the destroy.
 
     :param request: pytest's request, for the calling test's name.
     :param service_network: pytest-infrahouse's network: private subnets for the hosts, public
@@ -499,6 +502,8 @@ def ecs(
     :param aws_region: The Region to create the cluster in.
     :param test_role_arn: The role Terraform assumes, or ``None`` for the caller's credentials.
     :param boto3_session: pytest-infrahouse's session, to wait for the hosts and stop the tasks.
+    :param cleanup_ecs_task_definitions: pytest-infrahouse's cleanup of task definition families,
+        for the families of the module's services. It runs after this fixture's teardown.
     :return: The Terraform outputs of ``data/ecs``, as ``terraform output -json`` writes them:
 
         - ``cluster_name``: the cluster's name;
@@ -543,6 +548,8 @@ def ecs(
             )
             try:
                 cluster.wait_until_ready()
+                for family in cluster.service_task_definition_families:
+                    cleanup_ecs_task_definitions(family)
                 yield tf_output
             finally:
                 if not keep_after:

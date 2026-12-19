@@ -59,8 +59,8 @@ variable "zone_id" {
 
 variable "service_name_prefix" {
   description = <<-EOT
-    Prefix of the service's name, which the module also gives the cluster and the service's DNS record.
-    A random suffix makes the name unique in the account and Region.
+    Prefix of the service's name, which the module also gives the cluster. A random suffix makes the name
+    unique in the account and Region.
   EOT
   type        = string
   default     = "pytest-ecs"

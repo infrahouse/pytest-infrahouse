@@ -26,6 +26,8 @@ DEFAULT_STOP_REASON = (
 )
 # DescribeContainerInstances and DescribeTasks accept at most 100 ARNs per call.
 DESCRIBE_BATCH_SIZE = 100
+# DescribeServices accepts at most 10 services per call.
+DESCRIBE_SERVICES_BATCH_SIZE = 10
 # ECS sets a task's group to "service:<name>" when a service runs it.
 SERVICE_GROUP_PREFIX = "service:"
 
@@ -65,6 +67,35 @@ class ECSCluster:
         self._autoscaling_client = autoscaling_client
         self._cluster_name = cluster_name
         self._autoscaling_group_name = autoscaling_group_name
+
+    # --- Public properties ---
+
+    @property
+    def service_task_definition_families(self) -> List[str]:
+        """
+        :return: Task definition families of the cluster's services, sorted. ``terraform destroy``
+            deregisters a service's task definition but doesn't delete it, so the fixture has
+            ``cleanup_ecs_task_definitions`` delete these families after the destroy.
+        """
+        service_arns = [
+            arn
+            for page in self._ecs_client.get_paginator("list_services").paginate(
+                cluster=self._cluster_name
+            )
+            for arn in page["serviceArns"]
+        ]
+        families = set()
+        for start in range(0, len(service_arns), DESCRIBE_SERVICES_BATCH_SIZE):
+            for service in self._ecs_client.describe_services(
+                cluster=self._cluster_name,
+                services=service_arns[start : start + DESCRIBE_SERVICES_BATCH_SIZE],
+            )["services"]:
+                families.add(
+                    self._ecs_client.describe_task_definition(
+                        taskDefinition=service["taskDefinition"]
+                    )["taskDefinition"]["family"]
+                )
+        return sorted(families)
 
     # --- Public methods ---
 
