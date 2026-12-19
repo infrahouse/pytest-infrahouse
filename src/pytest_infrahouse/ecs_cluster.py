@@ -204,31 +204,6 @@ class ECSCluster:
         )["AutoScalingGroups"][0]
 
     @property
-    def _standalone_task_arns(self) -> List[str]:
-        """
-        :return: ARNs of the cluster's tasks whose desired status is RUNNING and that no service
-            runs: the tasks tests started.
-        """
-        running = [
-            arn
-            for page in self._ecs_client.get_paginator("list_tasks").paginate(
-                cluster=self._cluster_name, desiredStatus="RUNNING"
-            )
-            for arn in page["taskArns"]
-        ]
-        standalone = []
-        for start in range(0, len(running), DESCRIBE_BATCH_SIZE):
-            standalone.extend(
-                task["taskArn"]
-                for task in self._ecs_client.describe_tasks(
-                    cluster=self._cluster_name,
-                    tasks=running[start : start + DESCRIBE_BATCH_SIZE],
-                )["tasks"]
-                if not task.get("group", "").startswith(SERVICE_GROUP_PREFIX)
-            )
-        return standalone
-
-    @property
     def _ready_instance_ids(self) -> Set[str]:
         """
         :return: EC2 instance IDs of the cluster's ACTIVE container instances whose agent is
@@ -253,6 +228,31 @@ class ECSCluster:
                 ):
                     ready.add(container_instance["ec2InstanceId"])
         return ready
+
+    @property
+    def _standalone_task_arns(self) -> List[str]:
+        """
+        :return: ARNs of the cluster's tasks whose desired status is RUNNING and that no service
+            runs: the tasks tests started.
+        """
+        running = [
+            arn
+            for page in self._ecs_client.get_paginator("list_tasks").paginate(
+                cluster=self._cluster_name, desiredStatus="RUNNING"
+            )
+            for arn in page["taskArns"]
+        ]
+        standalone = []
+        for start in range(0, len(running), DESCRIBE_BATCH_SIZE):
+            standalone.extend(
+                task["taskArn"]
+                for task in self._ecs_client.describe_tasks(
+                    cluster=self._cluster_name,
+                    tasks=running[start : start + DESCRIBE_BATCH_SIZE],
+                )["tasks"]
+                if not task.get("group", "").startswith(SERVICE_GROUP_PREFIX)
+            )
+        return standalone
 
     # --- Private methods ---
 
