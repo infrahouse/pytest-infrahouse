@@ -1,9 +1,10 @@
 """
-Integration tests of the ``ecs`` fixture: an ECS cluster whose capacity is the EC2 instances of an
-Auto Scaling group, in the private subnets of ``service_network``.
+Integration tests of the ``ecs`` fixture: InfraHouse's ECS module (``infrahouse/ecs/aws``), with its
+hosts in the private subnets of ``service_network`` and its service behind a load balancer, named
+in ``subzone``. Tests run their own tasks on the cluster's hosts.
 
 The last test leaves a task running: the fixture's teardown must stop it before
-``terraform destroy``.
+``terraform destroy``, and leave the service's tasks to the destroy.
 """
 
 import time
@@ -24,9 +25,6 @@ from pytest_infrahouse.plugin import ECS_CLIENT_CONFIG
 
 # A small image from ECR Public. Docker Hub rate-limits image pulls from NAT addresses.
 IMAGE = "public.ecr.aws/docker/library/busybox:1.37"
-IMAGE_PARAMETER = (
-    "/aws/service/ecs/optimized-ami/amazon-linux-2023/recommended/image_id"
-)
 # Polls every 6 seconds, for up to 10 minutes: image pull, start and stop of a small task.
 TASK_WAITER_CONFIG = {"Delay": 6, "MaxAttempts": 100}
 # How long the exit-0 task runs: several polls, so the test sees it RUNNING.
@@ -35,9 +33,10 @@ TASK_RUN_SECONDS = 30
 # The ecs fixture is session-scoped, so in CI's full suite its teardown comes after every other
 # test file, more than an hour later, and the task must still be RUNNING for it to stop.
 LEFT_RUNNING_SECONDS = 86400
-# How long the SSM agent of a new host may take to come online.
-SSM_ONLINE_TIMEOUT = 600
-SSM_POLL_INTERVAL = 15
+# How long the service may take to be stable with a healthy target: the load balancer marks a new
+# target healthy after its health checks pass, and the fixture yields before that.
+SERVICE_READY_TIMEOUT = 600
+SERVICE_POLL_INTERVAL = 15
 # Task definitions and the empty cluster can be found by this tag if a test's cleanup fails.
 TAGS = [{"key": "created_by_test", "value": "infrahouse/pytest-infrahouse/test_ecs"}]
 # Values that pass every validation rule of data/ecs/variables.tf.
@@ -45,7 +44,9 @@ VALID_VARIABLES = {
     "region": "us-west-2",
     "environment": "test",
     "calling_test": "test_ecs.py",
+    "subnet_public_ids": ["subnet-0123456789abcdef2", "subnet-0123456789abcdef3"],
     "subnet_private_ids": ["subnet-0123456789abcdef0", "subnet-0123456789abcdef1"],
+    "zone_id": "Z0123456789ABCDEFGHIJ",
 }
 
 
@@ -164,6 +165,8 @@ def test_hosts_are_ready_container_instances(
     assert sorted(ci["ec2InstanceId"] for ci in container_instances) == sorted(
         host["InstanceId"] for host in hosts
     )
+    for host in hosts:
+        assert host["InstanceType"] == ecs["instance_type"]["value"]
     for container_instance in container_instances:
         assert container_instance["status"] == "ACTIVE", container_instance
         assert container_instance["agentConnected"] is True, container_instance
@@ -177,88 +180,44 @@ def test_hosts_are_ready_container_instances(
         )
 
 
-def test_hosts_configuration(
-    ecs: Dict[str, Any],
-    hosts: List[Dict[str, Any]],
-    service_network: Dict[str, Any],
-    ec2_client: BaseClient,
-    iam_client: BaseClient,
-    boto3_session: boto3.Session,
-    aws_region: str,
+def test_service_is_running(
+    ecs: Dict[str, Any], ecs_client: BaseClient, elbv2_client: BaseClient
 ) -> None:
     """
-    The hosts run AWS's recommended ECS-optimized Amazon Linux 2023 image, require IMDSv2, have
-    an encrypted root volume and no SSH key, accept no inbound traffic, run in the private
-    subnets, carry the fixture's tags and have the fixture's instance role.
+    The module's service is stable, with its desired number of tasks running, and its load
+    balancer has a healthy target: requests reach the service on the cluster's hosts.
     """
-    recommended_image_id = boto3_session.client(
-        "ssm", region_name=aws_region
-    ).get_parameter(Name=IMAGE_PARAMETER)["Parameter"]["Value"]
-    assert ecs["image_id"]["value"] == recommended_image_id
-
-    security_group_id = ecs["security_group_id"]["value"]
-    security_group = ec2_client.describe_security_groups(GroupIds=[security_group_id])[
-        "SecurityGroups"
-    ][0]
-    assert security_group["IpPermissions"] == []
-    assert security_group["VpcId"] == service_network["vpc_id"]["value"]
-
-    for host in hosts:
-        assert host["ImageId"] == recommended_image_id
-        assert host["InstanceType"] == ecs["instance_type"]["value"]
-        assert host["MetadataOptions"]["HttpTokens"] == "required"
-        assert "KeyName" not in host
-        assert [group["GroupId"] for group in host["SecurityGroups"]] == [
-            security_group_id
-        ]
-        assert host["SubnetId"] in service_network["subnet_private_ids"]["value"]
-
-        tags = {tag["Key"]: tag["Value"] for tag in host.get("Tags", [])}
-        assert tags["created_by_fixture"] == "infrahouse/pytest-infrahouse/ecs"
-        assert tags["environment"] == "test"
-        assert "created_by_test" in tags
-
-        root_volume_ids = [
-            mapping["Ebs"]["VolumeId"]
-            for mapping in host["BlockDeviceMappings"]
-            if mapping["DeviceName"] == host["RootDeviceName"]
-        ]
-        for volume in ec2_client.describe_volumes(VolumeIds=root_volume_ids)["Volumes"]:
-            assert volume["Encrypted"] is True, volume
-
-        profile_name = host["IamInstanceProfile"]["Arn"].split("/")[-1]
-        roles = iam_client.get_instance_profile(InstanceProfileName=profile_name)[
-            "InstanceProfile"
-        ]["Roles"]
-        assert [role["Arn"] for role in roles] == [ecs["instance_role_arn"]["value"]]
-
-
-def test_hosts_are_managed_by_ssm(
-    hosts: List[Dict[str, Any]], boto3_session: boto3.Session, aws_region: str
-) -> None:
-    """
-    Every host's SSM agent is online: Session Manager and GuardDuty's automated runtime agent
-    reach the hosts through SSM.
-    """
-    ssm_client = boto3_session.client("ssm", region_name=aws_region)
-    instance_ids = sorted(host["InstanceId"] for host in hosts)
-    deadline = time.monotonic() + SSM_ONLINE_TIMEOUT
+    cluster_name = ecs["cluster_name"]["value"]
+    service_name = ecs["service_name"]["value"]
+    target_group_arn = ecs["target_group_arn"]["value"]
+    deadline = time.monotonic() + SERVICE_READY_TIMEOUT
     while True:
-        online = sorted(
-            info["InstanceId"]
-            for info in ssm_client.describe_instance_information(
-                Filters=[{"Key": "InstanceIds", "Values": instance_ids}]
-            )["InstanceInformationList"]
-            if info["PingStatus"] == "Online"
+        service = ecs_client.describe_services(
+            cluster=cluster_name, services=[service_name]
+        )["services"][0]
+        healthy = [
+            description["Target"]["Id"]
+            for description in elbv2_client.describe_target_health(
+                TargetGroupArn=target_group_arn
+            )["TargetHealthDescriptions"]
+            if description["TargetHealth"]["State"] == "healthy"
+        ]
+        stable = (
+            service["status"] == "ACTIVE"
+            and len(service["deployments"]) == 1
+            and service["runningCount"] == service["desiredCount"] >= 1
         )
-        if online == instance_ids:
+        if stable and healthy:
             return
-        if time.monotonic() > deadline:
+        if time.monotonic() >= deadline:
             pytest.fail(
-                f"After {SSM_ONLINE_TIMEOUT} seconds, SSM reports {online} online "
-                f"of hosts {instance_ids}"
+                f"After {SERVICE_READY_TIMEOUT} seconds, service {service_name} has "
+                f"{service['runningCount']} of {service['desiredCount']} tasks running in "
+                f"{len(service['deployments'])} deployment(s), and target group "
+                f"{target_group_arn} has healthy targets {healthy}. Events: "
+                f"{[event['message'] for event in service['events'][:5]]}"
             )
-        time.sleep(SSM_POLL_INTERVAL)
+        time.sleep(SERVICE_POLL_INTERVAL)
 
 
 def test_outputs_match_aws(
@@ -292,6 +251,13 @@ def test_outputs_match_aws(
     assert sorted(ecs["subnet_ids"]["value"]) == sorted(
         service_network["subnet_private_ids"]["value"]
     )
+
+    services = ecs_client.describe_services(
+        cluster=ecs["cluster_arn"]["value"], services=[ecs["service_name"]["value"]]
+    )["services"]
+    assert [(service["serviceName"], service["status"]) for service in services] == [
+        (ecs["service_name"]["value"], "ACTIVE")
+    ]
 
 
 def test_task_runs_and_exits_zero(
@@ -334,12 +300,21 @@ def test_stop_tasks_stops_running_task(
 ) -> None:
     """
     ``ECSCluster.stop_tasks()``, which the fixture's teardown calls, stops a running task and
-    returns once the task is STOPPED.
+    returns once the task is STOPPED. It leaves the tasks of the cluster's services alone: a
+    service would start new ones, and ``terraform destroy`` deletes the services.
     """
     task = run_task(register_task_definition(["sleep", "3600"]))
     assert (
         task["lastStatus"] == "RUNNING"
     ), f"{task.get('stopCode')}: {task.get('stoppedReason')} {task['containers']}"
+    service_task_arns = sorted(
+        ecs_client.list_tasks(
+            cluster=ecs["cluster_arn"]["value"],
+            serviceName=ecs["service_name"]["value"],
+            desiredStatus="RUNNING",
+        )["taskArns"]
+    )
+    assert service_task_arns, "The module's service has no running task"
 
     reason = "Stopped by test_stop_tasks_stops_running_task"
     cluster = ECSCluster(
@@ -355,6 +330,12 @@ def test_stop_tasks_stops_running_task(
     )["tasks"][0]
     assert task["lastStatus"] == "STOPPED", task
     assert task["stoppedReason"] == reason
+    service_tasks = ecs_client.describe_tasks(
+        cluster=ecs["cluster_arn"]["value"], tasks=service_task_arns
+    )["tasks"]
+    assert sorted((t["taskArn"], t["desiredStatus"]) for t in service_tasks) == [
+        (arn, "RUNNING") for arn in service_task_arns
+    ]
 
 
 def test_stop_tasks_times_out(
@@ -442,9 +423,19 @@ def test_valid_variables_pass(variables_plan: Callable) -> None:
             "subnet_private_ids must name at least one subnet",
         ),
         (
-            "cluster_name_prefix",
-            "1-cluster",
-            "cluster_name_prefix must start with a letter",
+            "subnet_public_ids",
+            ["subnet-0123456789abcdef2"],
+            "subnet_public_ids must name at least two subnets",
+        ),
+        (
+            "service_name_prefix",
+            "1-service",
+            "service_name_prefix must start with a lowercase letter",
+        ),
+        (
+            "service_name_prefix",
+            "Pytest-ecs",
+            "service_name_prefix must start with a lowercase letter",
         ),
     ],
 )
