@@ -180,6 +180,19 @@ def test_hosts_are_ready_container_instances(
         )
 
 
+def test_hosts_require_imdsv2(hosts: List[Dict[str, Any]]) -> None:
+    """
+    Every host requires IMDSv2: instance metadata only with a session token. The spec asks it of
+    the hosts, and neither the ECS module's tests nor website-pod's check it, so this test catches
+    a module version that drops it.
+    """
+    for host in hosts:
+        assert host["MetadataOptions"]["HttpTokens"] == "required", (
+            host["InstanceId"],
+            host["MetadataOptions"],
+        )
+
+
 def test_service_is_running(
     ecs: Dict[str, Any], ecs_client: BaseClient, elbv2_client: BaseClient
 ) -> None:
